@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>工程預算執行狀況</title>
+
+    <!-- Tailwind -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- XLSX -->
+    <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+
+    <!-- Firebase -->
+    <script src="https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js" type="module"></script>
+    <script src="https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js" type="module"></script>
+    <script src="https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js" type="module"></script>
+
+    <style>
+        body { font-family: 'Noto Sans TC', sans-serif; background:#f8fafc; }
+        .sticky-col { position: sticky; left: 0; z-index: 20; }
+        .sticky-col-shadow { box-shadow: 2px 0 5px -1px rgba(0,0,0,.1); }
+    </style>
+</head>
+
+<body class="text-slate-800">
+
+<nav class="bg-slate-900 text-white py-3 px-4 sticky top-0 z-50">
+    <div class="flex justify-between items-center">
+        <span class="font-bold">工程預算執行狀況</span>
+        <div class="flex items-center space-x-3">
+            <span id="saveStatus" class="text-xs text-slate-400">系統準備中</span>
+            <button onclick="exportToExcel()" class="bg-slate-700 px-3 py-1 rounded text-xs">匯出 Excel</button>
+            <label class="bg-blue-600 px-3 py-1 rounded text-xs cursor-pointer">
+                匯入資料
+                <input type="file" id="excelInput" class="hidden" accept=".xlsx,.xls">
+            </label>
+        </div>
+    </div>
+</nav>
+
+<main class="p-4">
+
+    <div class="overflow-x-auto">
+        <table class="min-w-[1500px] w-full text-xs border-collapse">
+            <thead class="bg-slate-800 text-white">
+                <tr>
+                    <th class="p-2 sticky-col sticky-col-shadow">專案名稱</th>
+                    <th class="p-2 text-right">總建坪</th>
+                    <th class="p-2 text-right">原編預算(萬)</th>
+                    <th class="p-2 text-right">執行預算(萬)</th>
+                    <th class="p-2 text-right">請款累計(萬)</th>
+                    <th class="p-2 text-right">執行進度</th>
+                </tr>
+            </thead>
+            <tbody id="projectTableBody"></tbody>
+        </table>
+    </div>
+
+    <div id="noDataMessage" class="text-center text-slate-400 mt-8 hidden">
+        尚無資料
+    </div>
+
+</main>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+import { getAuth, signInAnonymously, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+import { getFirestore, doc, setDoc, onSnapshot } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+const firebaseConfig = JSON.parse(__firebase_config);
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'budget-app';
+
+let projectData = [];
+let currentUser = null;
+
+/* ---------- Auth ---------- */
+await signInAnonymously(auth);
+
+onAuthStateChanged(auth, user => {
+    if (!user) return;
+    currentUser = user;
+
+    const ref = doc(db, 'artifacts', appId, 'public', 'data', 'projects', 'main');
+    onSnapshot(ref, snap => {
+        projectData = snap.exists() ? snap.data().list || [] : [];
+        renderTable();
+        saveStatus.innerText = '雲端已連線';
+    });
+});
+
+/* ---------- Utils ---------- */
+const cleanNumber = v =>
+    typeof v === 'number' ? v :
+    parseFloat(String(v || '').replace(/,/g,'').trim()) || 0;
+
+const pick = (row, keys) => {
+    for (const k of Object.keys(row))
+        for (const key of keys)
+            if (k.includes(key)) return row[k];
+    return '';
+};
+
+/* ---------- Render ---------- */
+window.renderTable = () => {
+    const tbody = document.getElementById('projectTableBody');
+    tbody.innerHTML = '';
+
+    if (projectData.length === 0) {
+        noDataMessage.classList.remove('hidden');
+        return;
+    }
+    noDataMessage.classList.add('hidden');
+
+    projectData.forEach(p => {
+        const ratio = p.execBudget > 0 ? Math.round(p.paid / p.execBudget * 100) : 0;
+        tbody.innerHTML += `
+            <tr class="border-b">
+                <td class="p-2 sticky-col bg-white sticky-col-shadow font-bold">${p.name}</td>
+                <td class="p-2 text-right">${p.area}</td>
+                <td class="p-2 text-right">${p.originalBudget}</td>
+                <td class="p-2 text-right">${p.execBudget}</td>
+                <td class="p-2 text-right">${p.paid}</td>
+                <td class="p-2 text-right">${ratio}%</td>
+            </tr>
+        `;
+    });
+};
+
+/* ---------- Save ---------- */
+async function saveToCloud() {
+    if (!currentUser) return;
+    saveStatus.innerText = '同步中…';
+    const ref = doc(db, 'artifacts', appId, 'public', 'data', 'projects', 'main');
+    await setDoc(ref, { list: projectData, updatedAt: new Date().toISOString() });
+    saveStatus.innerText = '已同步';
+}
+
+/* ---------- Excel Import ---------- */
+excelInput.addEventListener('change', e => {
+    const file = e.target.files[0];
+    if (!file) return;
+
+    const reader = new FileReader();
+    reader.onload = async evt => {
+        const wb = XLSX.read(new Uint8Array(evt.target.result), { type:'array' });
+        const rows = XLSX.utils.sheet_to_json(wb.Sheets[wb.SheetNames[0]], { defval:'' });
+
+        projectData = rows
+            .map((r,i)=>({
+                id: Date.now()+i,
+                name: String(pick(r,['專案','案名','工程'])).trim(),
+                area: cleanNumber(pick(r,['建坪','面積'])),
+                originalBudget: cleanNumber(pick(r,['原編'])),
+                execBudget: cleanNumber(pick(r,['執行'])),
+                paid: cleanNumber(pick(r,['請款','已請']))
+            }))
+            .filter(p => p.name && !p.name.includes('合計'));
+
+        await saveToCloud();
+        renderTable();
+    };
+    reader.readAsArrayBuffer(file);
+    e.target.value='';
+});
+
+/* ---------- Export ---------- */
+window.exportToExcel = () => {
+    const ws = XLSX.utils.json_to_sheet(projectData);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, '預算執行');
+    XLSX.writeFile(wb, '預算執行狀況.xlsx');
+};
+</script>
+
+</body>
+</html>
